@@ -92,6 +92,227 @@
     <h2>Arduino IDE Implementation</h2>
     <img src="Arduino-Code.png" alt="Arduino Source Code">
 </section>
+<section>
+    <h2>Complete Arduino C++ Source Code</h2>
+
+<pre>
+#define LDR_PIN A0
+#define TRIG_PIN D5
+#define ECHO_PIN D6
+#define HIGH_BEAM_LED D1
+#define LOW_BEAM_LED D2
+#define INDICATOR_LED D7
+
+#define LDR_SAMPLES 5
+
+/* ---------- LDR FILTER ---------- */
+int ldrSamples[LDR_SAMPLES] = {0};
+int sampleIndex = 0;
+long ldrTotal = 0;
+
+/* ---------- HYSTERESIS ---------- */
+int lightHigh = 70;
+int lightLow  = 50;
+
+/* ---------- SYSTEM ---------- */
+int distanceThreshold = 30;
+int controlMode = 0;
+int systemStatus = 1;
+
+/* ---------- ANALYTICS ---------- */
+int currentBeamState = 1;   // 1 = HIGH, 0 = LOW
+int previousBeamState = 1;
+int switchCount = 0;
+
+unsigned long lastSwitchTime = 0;
+unsigned long totalResponseTime = 0;
+int responseSamples = 0;
+
+/* ---------- SPEED ---------- */
+float vehicleSpeed = 0;
+long previousDistance = 0;
+unsigned long previousTime = 0;
+
+/* ---------- NETWORK ---------- */
+WiFiClient client;
+unsigned long lastUpdateTime = 0;
+const unsigned long updateInterval = 15000;
+
+BlynkTimer timer;
+
+/* ---------- BLYNK CONTROLS ---------- */
+BLYNK_WRITE(V5) { distanceThreshold = param.asInt(); }
+BLYNK_WRITE(V6) { controlMode = param.asInt(); }
+
+BLYNK_WRITE(V8) {
+  systemStatus = param.asInt();
+  if (systemStatus == 0) {
+    analogWrite(HIGH_BEAM_LED, 0);
+    analogWrite(LOW_BEAM_LED, 0);
+    digitalWrite(INDICATOR_LED, LOW);
+  }
+}
+
+/* ========================================================= */
+
+void checkAndSend() {
+
+  if (systemStatus == 0) return;
+
+  /* ---------- LDR FILTER ---------- */
+  int rawLDR = analogRead(LDR_PIN);
+
+  ldrTotal -= ldrSamples[sampleIndex];
+  ldrSamples[sampleIndex] = rawLDR;
+  ldrTotal += rawLDR;
+  sampleIndex = (sampleIndex + 1) % LDR_SAMPLES;
+
+  int ldrValue = ldrTotal / LDR_SAMPLES;
+
+  /* ---------- ULTRASONIC ---------- */
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+
+  long duration = pulseIn(ECHO_PIN, HIGH, 30000);
+  long distance = duration * 0.034 / 2;
+
+  /* ---------- SPEED ESTIMATION ---------- */
+  unsigned long currentTime = millis();
+
+  if (previousTime != 0) {
+    float timeDiff = (currentTime - previousTime) / 1000.0;
+    if (timeDiff > 0)
+      vehicleSpeed = (previousDistance - distance) / timeDiff;
+  }
+
+  previousDistance = distance;
+  previousTime = currentTime;
+
+  /* ---------- DECISION LOGIC ---------- */
+
+  previousBeamState = currentBeamState;
+
+  if (controlMode == 1) {
+    currentBeamState = 0;  // Manual Low
+  }
+  else if (controlMode == 2) {
+    currentBeamState = 1;  // Manual High
+  }
+  else {
+
+    // Vehicle Priority
+    if (distance > 0 && distance < distanceThreshold) {
+      currentBeamState = 0;
+      digitalWrite(INDICATOR_LED, HIGH);
+    }
+    else {
+
+      digitalWrite(INDICATOR_LED, LOW);
+
+      // Hysteresis Light Control
+      if (ldrValue > lightHigh)
+        currentBeamState = 0;
+      else if (ldrValue < lightLow)
+        currentBeamState = 1;
+    }
+  }
+
+  /* ---------- APPLY OUTPUT ---------- */
+  if (currentBeamState == 1) {
+    analogWrite(HIGH_BEAM_LED, 1023);
+    analogWrite(LOW_BEAM_LED, 0);
+  }
+  else {
+    analogWrite(HIGH_BEAM_LED, 0);
+    analogWrite(LOW_BEAM_LED, 600);
+  }
+
+  /* ---------- SWITCH DETECTION ---------- */
+  if (currentBeamState != previousBeamState) {
+
+    unsigned long now = millis();
+
+    if (lastSwitchTime != 0) {
+      unsigned long responseTime = now - lastSwitchTime;
+      totalResponseTime += responseTime;
+      responseSamples++;
+    }
+
+    lastSwitchTime = now;
+    switchCount++;
+  }
+
+  float avgResponse = 0;
+  if (responseSamples > 0)
+    avgResponse = (float)totalResponseTime / responseSamples;
+
+  /* ---------- SERIAL DEBUG ---------- */
+  Serial.print("LDR: ");
+  Serial.print(ldrValue);
+  Serial.print(" | Dist: ");
+  Serial.print(distance);
+  Serial.print(" | Speed: ");
+  Serial.print(vehicleSpeed);
+  Serial.print(" | Switches: ");
+  Serial.print(switchCount);
+  Serial.print(" | AvgResp(ms): ");
+  Serial.println(avgResponse);
+
+  /* ---------- BLYNK ---------- */
+  Blynk.virtualWrite(V1, ldrValue);
+  Blynk.virtualWrite(V2, distance);
+  Blynk.virtualWrite(V3, currentBeamState);
+  Blynk.virtualWrite(V9, vehicleSpeed);
+  Blynk.virtualWrite(V10, switchCount);
+  Blynk.virtualWrite(V11, avgResponse);
+
+  /* ---------- THINGSPEAK ---------- */
+  if (millis() - lastUpdateTime >= updateInterval) {
+
+    ThingSpeak.setField(1, ldrValue);
+    ThingSpeak.setField(2, currentBeamState);
+    ThingSpeak.setField(3, distance);
+    ThingSpeak.setField(4, vehicleSpeed);
+    ThingSpeak.setField(5, switchCount);
+    ThingSpeak.setField(6, avgResponse);
+
+    ThingSpeak.writeFields(myChannelNumber, myWriteAPIKey);
+    lastUpdateTime = millis();
+  }
+}
+
+/* ========================================================= */
+
+void setup() {
+
+  Serial.begin(9600);
+
+  pinMode(HIGH_BEAM_LED, OUTPUT);
+  pinMode(LOW_BEAM_LED, OUTPUT);
+  pinMode(INDICATOR_LED, OUTPUT);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  WiFi.begin(ssid, password);
+  while (WiFi.status() != WL_CONNECTED)
+    delay(500);
+
+  ThingSpeak.begin(client);
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, password);
+
+  timer.setInterval(500L, checkAndSend);
+}
+
+void loop() {
+  Blynk.run();
+  timer.run();
+}
+</pre>
+
+</section>
 
 <section>
     <h2>Working Principle</h2>
